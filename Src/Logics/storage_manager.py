@@ -4,13 +4,12 @@ from collections.abc import Iterable, Callable
 from Src.Core.abstract_entity_repository import (
     abstract_entity_repository,
 )
-from Src.Core.abstract_event_source import abstract_event_source
 from Src.Core.abstract_manager import abstract_manager
 from Src.Core.entity_model import entity_model
 from Src.Core.exception import arguments_exception
 from Src.Core.validator import operation_exception, validator
-from Src.Dtos.operation_event_dto import operation_event_dto
 from Src.Logics.initial_catalog import demo_transactions, initial_catalog
+from Src.Logics.recipe_cleanup_observer import recipe_cleanup_observer
 from Src.Models.group_model import group_model
 from Src.Models.item_model import item_model
 from Src.Models.recipe_model import recipe_model
@@ -23,43 +22,44 @@ from Src.Models.warehouse_model import warehouse_model
 from Src.Logics.storage_repository import storage_repository
 
 
-class storage_manager(abstract_manager, abstract_entity_repository, abstract_event_source):
+class storage_manager(abstract_manager, abstract_entity_repository):
     """Фасад загрузки каталога; операции хранения делегирует репозиторию."""
 
     __instance = None
     __initialization_lock = RLock()
+    __initialized = False
 
-    def __new__(
-        cls, settings: settings_model, *, publish_event: Callable[[operation_event_dto], None] | None = None,
-    ):
+    def __new__(cls, settings: settings_model):
         """Создаёт общий экземпляр менеджера."""
         with cls.__initialization_lock:
             if cls.__instance is None:
                 cls.__instance = super().__new__(cls)
-                cls.__instance.__initialized = False
             return cls.__instance
 
-    def __init__(
-        self, settings: settings_model, *, publish_event: Callable[[operation_event_dto], None] | None = None,
-    ) -> None:
+    def __init__(self, settings: settings_model) -> None:
         """Подготавливает хранилище один раз при первом создании."""
         with self.__initialization_lock:
             if not self.__initialized:
-                validator.validate(settings, settings_model, field="settings")
-                self.__settings = settings
-                self.__repository = storage_repository()
-                self._is_loaded = False
+                self.__initialize(settings, storage_repository())
 
-            if publish_event is not None:
-                self.set_event_publisher(publish_event)
+    @classmethod
+    def create_for_app(cls, settings: settings_model, *, repository: storage_repository) -> "storage_manager":
+        """Создаёт отдельное хранилище с заранее подключённым репозиторием."""
+        instance = object.__new__(cls)
+        instance.__initialize(settings, repository)
+        return instance
 
-            if not self.__initialized:
-                self.convert()
-                self.__initialized = True
-
-    def set_event_publisher(self, publish_event: Callable[[operation_event_dto], None]) -> None:
-        """Передаёт издателя в репозиторий, где регистрируются движения."""
-        self.__repository.set_event_publisher(publish_event)
+    def __initialize(self, settings: settings_model, repository: storage_repository) -> None:
+        """Подключает репозиторий и загружает стартовые данные."""
+        validator.validate(settings, settings_model, field="settings")
+        self.__settings = settings
+        self.__repository = repository
+        # Менеджер удерживает подписчика, пока используется хранилище.
+        self.__recipe_cleanup_observer = recipe_cleanup_observer()
+        repository.subscribe(self.__recipe_cleanup_observer)
+        self._is_loaded = False
+        self.convert()
+        self.__initialized = True
 
     @classmethod
     def initialize_empty(cls, instance: "storage_manager") -> None:

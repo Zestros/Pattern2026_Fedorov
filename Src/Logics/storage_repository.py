@@ -1,5 +1,6 @@
 from threading import RLock
 from collections.abc import Iterable, Callable
+from contextlib import ExitStack
 from Src.Core.abstract_entity_repository import abstract_entity_repository, validate_entity_type
 from Src.Core.abstract_event_source import abstract_event_source
 from Src.Core.entity_model import entity_model
@@ -9,8 +10,11 @@ from Src.Core.exception import arguments_exception
 from Src.Core.log_subsystem import log_subsystem
 from Src.Core.validator import validator
 from Src.Dtos.operation_event_dto import operation_event_dto
+from Src.Dtos.recipe_cleanup_request import recipe_cleanup_change, recipe_cleanup_request
 from Src.Logics.reference_graph import reference_graph
 from Src.Logics.entity_state import entity_state
+from Src.Models.item_model import item_model
+from Src.Models.recipe_model import recipe_model
 from Src.Models.transaction_model import transaction_model
 
 
@@ -18,15 +22,10 @@ class storage_repository(abstract_entity_repository, abstract_event_source):
     """Хранит объекты по коду и атомарно регистрирует граф их зависимостей."""
     def __init__(self) -> None:
         """Создаёт независимый каталог, граф ссылок и общую блокировку операций."""
+        super().__init__()
         self.__models = {}
         self.__graph = reference_graph()
         self.__lock = RLock()
-        self.__publish_event: Callable[[operation_event_dto], None] | None = None
-
-    def set_event_publisher(self, publish_event: Callable[[operation_event_dto], None]) -> None:
-        """Подключает публикацию событий о регистрации складских движений."""
-        with self.__lock:
-            self.__publish_event = publish_event
 
     def list(self, entity_type: type[entity_model]) -> tuple[entity_model, ...]:
         """Возвращает снимок состава коллекции в порядке регистрации."""
@@ -57,17 +56,68 @@ class storage_repository(abstract_entity_repository, abstract_event_source):
             return tuple(self.__models[owner] for owner in self.__graph.owners(model.unique_code))
 
     def delete(self, entity_type: type[entity_model], code: str) -> bool:
-        """Удаляет сущность без входящих ссылок и снимает её исходящие связи."""
+        """Удаляет сущность, очищая допустимые ссылки из составов карт."""
         with self.__lock:
             model = self.find(entity_type, code)
             if model is None:
                 return False
-            if self.find_references(entity_type, code):
-                raise entity_conflict_exception("code", "На сущность ссылаются другие сущности")
-            self.__graph.remove(model.unique_code, self.__graph.targets(model))
-            del self.__models[model.unique_code]
+            model_code = model.unique_code
+            targets = self.__graph.targets(model)
+            references = self.find_references(entity_type, code)
+            changes = self.__cleanup_recipe_references(model, references) if references else ()
+            self.__graph.remove(model_code, targets)
+            del self.__models[model_code]
             model._set_registered(False)
-            return True
+
+            events = [
+                operation_event_dto(
+                    subsystem=log_subsystem.CRUD, operation="recipe_ingredients_removed", phase=event_phase.COMPLETED,
+                    entity_type="recipe", entity_code=change.recipe.unique_code,
+                    details={"item_code": model_code, "removed_rows": change.removed_rows},
+                )
+                for change in changes
+            ]
+        for event in events:
+            self._notify(event)
+        return True
+
+    def __cleanup_recipe_references(
+        self, model: entity_model, references: tuple[entity_model, ...],
+    ) -> tuple[recipe_cleanup_change, ...]:
+        """Применяет подготовленные составы после проверки всех входящих ссылок."""
+        recipes = tuple(owner for owner in references if isinstance(owner, recipe_model))
+        if not isinstance(model, item_model) or len(recipes) != len(references):
+            raise entity_conflict_exception("code", "На сущность ссылаются другие сущности")
+
+        try:
+            request = recipe_cleanup_request(model.unique_code, recipes)
+            self._notify(request)
+            changes = tuple(request.changes)
+            prepared_recipes = {id(change.recipe) for change in changes}
+            if len(changes) != len(recipes) or prepared_recipes != {id(recipe) for recipe in recipes}:
+                raise arguments_exception("ingredients", "В картах остались ссылки на номенклатуру")
+
+            with ExitStack() as staged:
+                outgoing = {}
+                for change in changes:
+                    old_targets = self.__graph.targets(change.recipe)
+                    new_targets = self.__graph.validate_targets(
+                        self.__models, {}, change.candidate, original=change.recipe,
+                    )
+                    if model.unique_code in new_targets:
+                        raise arguments_exception("ingredients", "В картах остались ссылки на номенклатуру")
+                    staged.enter_context(entity_state.apply(change.recipe, change.candidate))
+                    outgoing[change.recipe.unique_code] = (old_targets, new_targets)
+
+                for change in changes:
+                    self.__graph.validate_affected(self.__models, change.recipe.unique_code, change.recipe)
+        except arguments_exception as error:
+            raise entity_conflict_exception("code", f"Удаление нарушает состав рецепта. {error}") from error
+
+        for recipe_code, (old_targets, new_targets) in outgoing.items():
+            self.__graph.remove(recipe_code, old_targets - new_targets)
+            self.__graph.add(recipe_code, new_targets - old_targets)
+        return changes
 
     def update(
         self, entity_type: type[entity_model], code: str, fields: dict[str, object],
@@ -132,8 +182,7 @@ class storage_repository(abstract_entity_repository, abstract_event_source):
                 value.validate_state()
             self.__publish(pending, outgoing)
 
-            publish_event = self.__publish_event
-            if publish_event is None:
+            if not self._has_subscribers():
                 return
             events = [
                 operation_event_dto(
@@ -150,7 +199,7 @@ class storage_repository(abstract_entity_repository, abstract_event_source):
                 if isinstance(movement, transaction_model)
             ]
         for event in events:
-            publish_event(event)
+            self._notify(event)
 
     def __collect_dependencies(self, pending: dict, original: entity_model | None = None) -> None:
         """Обходит каждый новый объект один раз, переиспользуя сохранённые зависимости."""

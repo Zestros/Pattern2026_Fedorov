@@ -14,6 +14,9 @@ from Src.Core.report_type_enum import report_type_enum
 from Src.Core.validator import operation_exception
 from Src.Logics.settings_manager import setting_manager
 from Src.Logics.storage_manager import storage_manager
+from Src.Models.item_model import item_model
+from Src.Models.recipe_item_model import recipe_item_model
+from Src.Models.recipe_model import recipe_model
 from Src.Models.transaction_model import transaction_model
 
 
@@ -22,19 +25,109 @@ TURNOVER_URL = "/api/reports/turnover?date_from=2026-02-01&date_to=2026-02-28"
 
 
 @pytest.fixture
-def observed_app(monkeypatch):
-    """Создаёт приложение со своим потоком журнала и чистыми менеджерами."""
-    monkeypatch.setattr(storage_manager, "_storage_manager__instance", None)
-    monkeypatch.delattr(setting_manager, "instance", raising=False)
+def observed_app():
+    """Создаёт приложение со своим потоком журнала."""
     stream = StringIO()
     return create_app(log_stream=stream).app, stream
 
 
-def test_appended_log_create_app_with_existing_log_file(monkeypatch, tmp_path):
+def register_cleanup_recipes(
+    storage: storage_manager, *, keep_packaging: bool = False,
+) -> tuple[item_model, recipe_model, recipe_model]:
+    """Регистрирует вложенную карту и блюдо с общей удаляемой позицией."""
+    flour = next(item for item in storage.items if item.name == "Мука")
+    unit = flour.unit.base_unit
+    item = item_model("Сырьё", "Сырьё для очистки карт", flour.group, unit)
+    inner = recipe_model("Карта полуфабриката", unit)
+    inner.add_ingredient(item, 1)
+    inner.add_ingredient(item, 2, is_packaging=True)
+    if keep_packaging:
+        inner.add_ingredient(flour, 1, is_packaging=True)
+    component = recipe_item_model("Полуфабрикат", "Составной полуфабрикат", flour.group, unit, inner)
+    outer = recipe_model("Карта блюда", unit)
+    outer.add_ingredient(component, 1)
+    outer.add_ingredient(item, 3)
+    storage.add(recipe_model, outer)
+    return item, inner, outer
+
+
+def test_cleaned_and_logged_delete_item_from_all_recipe_occurrences(observed_app):
+    """<summary>Удаление очищает повторные строки и вложенную карту, записывая итог каждой карты.</summary>"""
+    # Подготовка
+    app, stream = observed_app
+    storage = app.extensions["report_storage"]
+    item, inner, outer = register_cleanup_recipes(storage)
+    retained_row = outer.ingredients[0]
+    client = app.test_client()
+    url = f"/api/entities/item/{item.unique_code}"
+
+    # Действие
+    deleted = client.delete(url)
+    repeated = client.delete(url)
+
+    # Проверка
+    assert (deleted.status_code, repeated.status_code) == (204, 404)
+    assert storage.find(item_model, item.unique_code) is None
+    assert storage.find(recipe_model, inner.unique_code) is inner
+    assert storage.find(recipe_model, outer.unique_code) is outer
+    assert inner.ingredients == ()
+    assert outer.ingredients == (retained_row,)
+    assert retained_row.item.recipe is inner
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    cleanup = [record for record in records if record["operation"] == "recipe_ingredients_removed"]
+    assert len(cleanup) == 2
+    assert {record["entity_code"]: record["details"] for record in cleanup} == {
+        inner.unique_code: {"item_code": item.unique_code, "removed_rows": 2},
+        outer.unique_code: {"item_code": item.unique_code, "removed_rows": 1},
+    }
+    assert all(
+        (record["subsystem"], record["entity_type"], record["phase"]) == ("CRUD", "recipe", "completed")
+        for record in cleanup
+    )
+
+
+@pytest.mark.parametrize("blocked_by_movement", (True, False))
+def test_preserved_recipes_delete_item_with_conflict(observed_app, blocked_by_movement):
+    """<summary>Складское движение или ошибка расчёта зависимой карты сохраняют все исходные строки.</summary>"""
+    # Подготовка
+    app, stream = observed_app
+    storage = app.extensions["report_storage"]
+    item, inner, outer = register_cleanup_recipes(storage, keep_packaging=not blocked_by_movement)
+    if blocked_by_movement:
+        storage.add(transaction_model, transaction_model(
+            datetime(2026, 2, 3), storage.warehouses[0], item, item.unit, 5,
+        ))
+    original_rows = inner.ingredients, outer.ingredients
+    original_references = storage.find_references(item_model, item.unique_code)
+
+    # Действие
+    response = app.test_client().delete(f"/api/entities/item/{item.unique_code}")
+
+    # Проверка
+    assert response.status_code == 409
+    expected_error = (
+        "На сущность ссылаются другие сущности" if blocked_by_movement else "Удаление нарушает состав рецепта"
+    )
+    assert expected_error in response.get_data(as_text=True)
+    assert storage.find(item_model, item.unique_code) is item
+    assert (inner.ingredients, outer.ingredients) == original_rows
+    assert all(
+        row is original
+        for recipe, original_ingredients in zip((inner, outer), original_rows)
+        for row, original in zip(recipe.ingredients, original_ingredients)
+    )
+    assert storage.find_references(item_model, item.unique_code) == original_references
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert all(record["operation"] != "recipe_ingredients_removed" for record in records)
+    assert any(
+        record["operation"] == "delete" and record["phase"] == "rejected" and record["entity_code"] == item.unique_code
+        for record in records
+    )
+
+
+def test_appended_log_create_app_with_existing_log_file(tmp_path):
     """<summary>Запуск и HTTP-запрос дополняют существующий файл журнала строками JSON в UTF-8.</summary>"""
     # Подготовка
-    monkeypatch.setattr(storage_manager, "_storage_manager__instance", None)
-    monkeypatch.delattr(setting_manager, "instance", raising=False)
     log_path = tmp_path / "operations.log"
     previous = {"message": "Предыдущая запись"}
     log_path.write_text(json.dumps(previous, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -58,8 +151,6 @@ def test_appended_log_create_app_with_existing_log_file(monkeypatch, tmp_path):
 def test_logged_startup_create_app_connects_sources_before_loading(monkeypatch):
     """<summary>Оба источника успевают опубликовать первые события при сборке приложения.</summary>"""
     # Подготовка
-    monkeypatch.setattr(storage_manager, "_storage_manager__instance", None)
-    monkeypatch.delattr(setting_manager, "instance", raising=False)
     load = setting_manager.load
     stream = StringIO()
 
@@ -82,6 +173,38 @@ def test_logged_startup_create_app_connects_sources_before_loading(monkeypatch):
     assert [(record["operation"], record["entity_code"]) for record in movements] == [
         ("movement_recorded", movement.unique_code) for movement in storage.transactions
     ]
+
+
+def test_isolated_journals_create_app_with_two_live_applications(observed_app, tmp_path):
+    """<summary>Движение и изменение настроек первого приложения попадают только в его журнал.</summary>"""
+    # Подготовка
+    first_app, first_stream = observed_app
+    second_stream = StringIO()
+    second_app = create_app(log_stream=second_stream).app
+    first_offset = first_stream.tell()
+    second_journal = second_stream.getvalue()
+    storage = first_app.extensions["report_storage"]
+    settings = first_app.extensions["report_settings"]
+    original_format = settings.settings.response_format
+    target_format = report_type_enum.TXT if original_format is report_type_enum.CSV else report_type_enum.CSV
+    initial_path = Path(__file__).resolve().parents[2] / "settings.json"
+    values = json.loads(initial_path.read_text(encoding="utf-8"))
+    changed_path = tmp_path / "settings.json"
+    changed_path.write_text(json.dumps(values | {"response_format": target_format.name}), encoding="utf-8")
+    item = storage.items[0]
+    movement = transaction_model(datetime(2026, 2, 3), storage.warehouses[0], item, item.unit.base_unit, 5)
+
+    # Действие
+    storage.add(transaction_model, movement)
+    settings.load(str(changed_path))
+
+    # Проверка
+    recorded, changed = [json.loads(line) for line in first_stream.getvalue()[first_offset:].splitlines()]
+    assert (recorded["operation"], recorded["entity_code"]) == ("movement_recorded", movement.unique_code)
+    assert (changed["operation"], changed["details"]) == ("change", {"changed_fields": ["response_format"]})
+    assert second_stream.getvalue() == second_journal
+    assert second_app.extensions["report_storage"].find(transaction_model, movement.unique_code) is None
+    assert second_app.extensions["report_settings"].settings.response_format is original_format
 
 
 def test_logged_movements_register_models_after_successful_registration(observed_app):
@@ -233,7 +356,7 @@ def test_logged_settings_load_detects_only_applied_changes(observed_app, tmp_pat
     """<summary>Загрузка нового формата даёт одно событие изменения и сразу обновляет формат отчёта.</summary>"""
     # Подготовка
     app, stream = observed_app
-    settings = setting_manager()
+    settings = app.extensions["report_settings"]
     initial_path = Path(__file__).resolve().parents[2] / "settings.json"
     values = json.loads(initial_path.read_text(encoding="utf-8"))
     target = report_type_enum.TXT if settings.settings.response_format is report_type_enum.CSV else report_type_enum.CSV
@@ -254,7 +377,6 @@ def test_logged_settings_load_detects_only_applied_changes(observed_app, tmp_pat
     # Проверка
     records = [json.loads(line) for line in stream.getvalue().splitlines()]
     initial, changed = [record for record in records if record["subsystem"] == "SETTINGS"]
-    assert settings is app.extensions["report_settings"]
     assert initial["operation"] == "load"
     assert changed["operation"] == "change"
     assert changed["details"] == {"changed_fields": ["response_format"]}

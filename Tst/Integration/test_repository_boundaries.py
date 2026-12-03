@@ -1,9 +1,11 @@
 """Интеграционные проверки репозитория, маппинга и самостоятельных графов."""
 import pytest
+from Src.Core.entity_conflict_exception import entity_conflict_exception
 from Src.Core.entity_model import entity_model
 from Src.Core.exception import arguments_exception
 from Src.Dtos.entity_dto import entity_dto
 from Src.Logics.dto_mapping import model_mapping, mapping_registry, dto_mapper
+from Src.Logics.recipe_cleanup_observer import recipe_cleanup_observer
 from Src.Logics.storage_repository import storage_repository
 from Src.Logics.resource_catalog import resource_definition, resource_catalog
 from Src.Models.group_model import group_model
@@ -258,3 +260,26 @@ def test_registered_dependencies_add_recipe_ingredient_collection():
     assert repository.find(unit_model, unit.unique_code) is unit
     assert recipe.ingredients[0].item is item
     assert {id(owner) for owner in repository.find_references(unit_model, unit.unique_code)} == {id(recipe), id(item)}
+
+
+def test_deleted_item_delete_after_subscribing_recipe_cleanup():
+    """<summary>Репозиторий сохраняет позицию до подключения наблюдателя и очищает карту после подписки.</summary>"""
+    # Подготовка
+    repository = storage_repository()
+    group, unit = group_model("Группа"), unit_model("Грамм")
+    item = item_model("Продукт", "Продукт для карты", group, unit)
+    recipe = recipe_model("Карта", unit)
+    ingredient = recipe.add_ingredient(item, 2)
+    repository.add(recipe_model, recipe)
+
+    # Действие и проверка
+    with pytest.raises(entity_conflict_exception):
+        repository.delete(item_model, item.unique_code)
+    assert repository.find(item_model, item.unique_code) is item
+    assert recipe.ingredients == (ingredient,)
+
+    subscriber = recipe_cleanup_observer()
+    repository.subscribe(subscriber)
+    assert repository.delete(item_model, item.unique_code)
+    assert repository.find(item_model, item.unique_code) is None
+    assert recipe.ingredients == ()

@@ -562,6 +562,23 @@ def test_protected_unit_storage_manager_delete_and_change_code(settings):
     assert kilogram.base_unit.name == "г"
 
 
+def test_cleaned_recipe_storage_manager_delete_with_default_subscription(manager, models):
+    """<summary>Менеджер при обычном создании подписывает наблюдателя очистки на свой репозиторий.</summary>"""
+    # Подготовка
+    item = models["item"]
+    recipe = recipe_model("Карта", models["unit"])
+    recipe.add_ingredient(item, 2)
+    manager.add(recipe_model, recipe)
+
+    # Действие
+    deleted = manager.delete(item_model, item.unique_code)
+
+    # Проверка
+    assert deleted
+    assert manager.find(item_model, item.unique_code) is None
+    assert recipe.ingredients == ()
+
+
 def test_updated_links_storage_manager_update_and_delete_recipe(manager, models):
     """<summary>Замена строк снимает старые ссылки и регистрирует новые, удаление карты освобождает товары.</summary>"""
     # Подготовка
