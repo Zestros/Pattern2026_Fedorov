@@ -1,12 +1,11 @@
 from abc import ABC, abstractmethod
-
-from Src.Dtos.operation_event_dto import operation_event_dto
+from typing import Any
 
 
 class abstract_observation(ABC):
-    """Общий контракт подписчика на события операций."""
+    """Общий контракт подписчика на события источника."""
 
     @abstractmethod
-    def handler(self, event: operation_event_dto) -> None:
+    def handler(self, event: Any) -> None:
         """Обрабатывает событие наблюдаемого источника."""
         pass

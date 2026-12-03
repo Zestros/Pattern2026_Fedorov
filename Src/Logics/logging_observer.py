@@ -13,8 +13,10 @@ class logging_observer(abstract_observation):
         """Получает журнал, который будет записывать события."""
         self.__logger = logger
 
-    def handler(self, event: operation_event_dto) -> None:
-        """Записывает событие и отдельно сообщает об ошибке вывода."""
+    def handler(self, event: object) -> None:
+        """Записывает события операций и отдельно сообщает об ошибке вывода."""
+        if not isinstance(event, operation_event_dto):
+            return
         try:
             self.__logger.write(event)
         except (OSError, ValueError) as error:

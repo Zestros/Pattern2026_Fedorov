@@ -1,10 +1,9 @@
 from abc import ABC
 from threading import Lock
+from typing import Any
 from weakref import WeakValueDictionary
 
 from Src.Core.abstract_observation import abstract_observation
-from Src.Dtos.operation_event_dto import operation_event_dto
-
 
 class abstract_event_source(ABC):
     """Хранит слабые ссылки на подписчиков и рассылает события источника."""
@@ -29,7 +28,7 @@ class abstract_event_source(ABC):
         with self.__subscriptions_lock:
             return bool(self.__subscribers)
 
-    def _notify(self, event: operation_event_dto) -> None:
+    def _notify(self, event: Any) -> None:
         """Вызывает подписчиков по снимку списка, освободив блокировку подписок."""
         with self.__subscriptions_lock:
             subscribers = tuple(self.__subscribers.values())

@@ -208,7 +208,10 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
     delete:
-      summary: Удалить сущность без входящих ссылок
+      summary: Удалить сущность
+      description: >
+        При удалении номенклатуры позиция удаляется из составов всех рецептов.
+        Ссылки вне составов рецептов или нарушение ограничений рецепта приводят к HTTP 409.
       operationId: delete_entity
       responses:
         '204': {description: Сущность удалена}

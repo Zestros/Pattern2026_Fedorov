@@ -9,6 +9,7 @@ from Src.Core.entity_model import entity_model
 from Src.Core.exception import arguments_exception
 from Src.Core.validator import operation_exception, validator
 from Src.Logics.initial_catalog import demo_transactions, initial_catalog
+from Src.Logics.recipe_cleanup_observer import recipe_cleanup_observer
 from Src.Models.group_model import group_model
 from Src.Models.item_model import item_model
 from Src.Models.recipe_model import recipe_model
@@ -53,6 +54,9 @@ class storage_manager(abstract_manager, abstract_entity_repository):
         validator.validate(settings, settings_model, field="settings")
         self.__settings = settings
         self.__repository = repository
+        # Менеджер удерживает подписчика, пока используется хранилище.
+        self.__recipe_cleanup_observer = recipe_cleanup_observer()
+        repository.subscribe(self.__recipe_cleanup_observer)
         self._is_loaded = False
         self.convert()
         self.__initialized = True

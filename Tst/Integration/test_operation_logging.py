@@ -13,6 +13,10 @@ from Src.Core.entity_conflict_exception import entity_conflict_exception
 from Src.Core.report_type_enum import report_type_enum
 from Src.Core.validator import operation_exception
 from Src.Logics.settings_manager import setting_manager
+from Src.Logics.storage_manager import storage_manager
+from Src.Models.item_model import item_model
+from Src.Models.recipe_item_model import recipe_item_model
+from Src.Models.recipe_model import recipe_model
 from Src.Models.transaction_model import transaction_model
 
 
@@ -25,6 +29,100 @@ def observed_app():
     """Создаёт приложение со своим потоком журнала."""
     stream = StringIO()
     return create_app(log_stream=stream).app, stream
+
+
+def register_cleanup_recipes(
+    storage: storage_manager, *, keep_packaging: bool = False,
+) -> tuple[item_model, recipe_model, recipe_model]:
+    """Регистрирует вложенную карту и блюдо с общей удаляемой позицией."""
+    flour = next(item for item in storage.items if item.name == "Мука")
+    unit = flour.unit.base_unit
+    item = item_model("Сырьё", "Сырьё для очистки карт", flour.group, unit)
+    inner = recipe_model("Карта полуфабриката", unit)
+    inner.add_ingredient(item, 1)
+    inner.add_ingredient(item, 2, is_packaging=True)
+    if keep_packaging:
+        inner.add_ingredient(flour, 1, is_packaging=True)
+    component = recipe_item_model("Полуфабрикат", "Составной полуфабрикат", flour.group, unit, inner)
+    outer = recipe_model("Карта блюда", unit)
+    outer.add_ingredient(component, 1)
+    outer.add_ingredient(item, 3)
+    storage.add(recipe_model, outer)
+    return item, inner, outer
+
+
+def test_cleaned_and_logged_delete_item_from_all_recipe_occurrences(observed_app):
+    """<summary>Удаление очищает повторные строки и вложенную карту, записывая итог каждой карты.</summary>"""
+    # Подготовка
+    app, stream = observed_app
+    storage = app.extensions["report_storage"]
+    item, inner, outer = register_cleanup_recipes(storage)
+    retained_row = outer.ingredients[0]
+    client = app.test_client()
+    url = f"/api/entities/item/{item.unique_code}"
+
+    # Действие
+    deleted = client.delete(url)
+    repeated = client.delete(url)
+
+    # Проверка
+    assert (deleted.status_code, repeated.status_code) == (204, 404)
+    assert storage.find(item_model, item.unique_code) is None
+    assert storage.find(recipe_model, inner.unique_code) is inner
+    assert storage.find(recipe_model, outer.unique_code) is outer
+    assert inner.ingredients == ()
+    assert outer.ingredients == (retained_row,)
+    assert retained_row.item.recipe is inner
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    cleanup = [record for record in records if record["operation"] == "recipe_ingredients_removed"]
+    assert len(cleanup) == 2
+    assert {record["entity_code"]: record["details"] for record in cleanup} == {
+        inner.unique_code: {"item_code": item.unique_code, "removed_rows": 2},
+        outer.unique_code: {"item_code": item.unique_code, "removed_rows": 1},
+    }
+    assert all(
+        (record["subsystem"], record["entity_type"], record["phase"]) == ("CRUD", "recipe", "completed")
+        for record in cleanup
+    )
+
+
+@pytest.mark.parametrize("blocked_by_movement", (True, False))
+def test_preserved_recipes_delete_item_with_conflict(observed_app, blocked_by_movement):
+    """<summary>Складское движение или ошибка расчёта зависимой карты сохраняют все исходные строки.</summary>"""
+    # Подготовка
+    app, stream = observed_app
+    storage = app.extensions["report_storage"]
+    item, inner, outer = register_cleanup_recipes(storage, keep_packaging=not blocked_by_movement)
+    if blocked_by_movement:
+        storage.add(transaction_model, transaction_model(
+            datetime(2026, 2, 3), storage.warehouses[0], item, item.unit, 5,
+        ))
+    original_rows = inner.ingredients, outer.ingredients
+    original_references = storage.find_references(item_model, item.unique_code)
+
+    # Действие
+    response = app.test_client().delete(f"/api/entities/item/{item.unique_code}")
+
+    # Проверка
+    assert response.status_code == 409
+    expected_error = (
+        "На сущность ссылаются другие сущности" if blocked_by_movement else "Удаление нарушает состав рецепта"
+    )
+    assert expected_error in response.get_data(as_text=True)
+    assert storage.find(item_model, item.unique_code) is item
+    assert (inner.ingredients, outer.ingredients) == original_rows
+    assert all(
+        row is original
+        for recipe, original_ingredients in zip((inner, outer), original_rows)
+        for row, original in zip(recipe.ingredients, original_ingredients)
+    )
+    assert storage.find_references(item_model, item.unique_code) == original_references
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert all(record["operation"] != "recipe_ingredients_removed" for record in records)
+    assert any(
+        record["operation"] == "delete" and record["phase"] == "rejected" and record["entity_code"] == item.unique_code
+        for record in records
+    )
 
 
 def test_appended_log_create_app_with_existing_log_file(tmp_path):
