@@ -13,7 +13,6 @@ from Src.Core.entity_conflict_exception import entity_conflict_exception
 from Src.Core.report_type_enum import report_type_enum
 from Src.Core.validator import operation_exception
 from Src.Logics.settings_manager import setting_manager
-from Src.Logics.storage_manager import storage_manager
 from Src.Models.transaction_model import transaction_model
 
 
@@ -22,19 +21,15 @@ TURNOVER_URL = "/api/reports/turnover?date_from=2026-02-01&date_to=2026-02-28"
 
 
 @pytest.fixture
-def observed_app(monkeypatch):
-    """Создаёт приложение со своим потоком журнала и чистыми менеджерами."""
-    monkeypatch.setattr(storage_manager, "_storage_manager__instance", None)
-    monkeypatch.delattr(setting_manager, "instance", raising=False)
+def observed_app():
+    """Создаёт приложение со своим потоком журнала."""
     stream = StringIO()
     return create_app(log_stream=stream).app, stream
 
 
-def test_appended_log_create_app_with_existing_log_file(monkeypatch, tmp_path):
+def test_appended_log_create_app_with_existing_log_file(tmp_path):
     """<summary>Запуск и HTTP-запрос дополняют существующий файл журнала строками JSON в UTF-8.</summary>"""
     # Подготовка
-    monkeypatch.setattr(storage_manager, "_storage_manager__instance", None)
-    monkeypatch.delattr(setting_manager, "instance", raising=False)
     log_path = tmp_path / "operations.log"
     previous = {"message": "Предыдущая запись"}
     log_path.write_text(json.dumps(previous, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -58,8 +53,6 @@ def test_appended_log_create_app_with_existing_log_file(monkeypatch, tmp_path):
 def test_logged_startup_create_app_connects_sources_before_loading(monkeypatch):
     """<summary>Оба источника успевают опубликовать первые события при сборке приложения.</summary>"""
     # Подготовка
-    monkeypatch.setattr(storage_manager, "_storage_manager__instance", None)
-    monkeypatch.delattr(setting_manager, "instance", raising=False)
     load = setting_manager.load
     stream = StringIO()
 
@@ -82,6 +75,38 @@ def test_logged_startup_create_app_connects_sources_before_loading(monkeypatch):
     assert [(record["operation"], record["entity_code"]) for record in movements] == [
         ("movement_recorded", movement.unique_code) for movement in storage.transactions
     ]
+
+
+def test_isolated_journals_create_app_with_two_live_applications(observed_app, tmp_path):
+    """<summary>Движение и изменение настроек первого приложения попадают только в его журнал.</summary>"""
+    # Подготовка
+    first_app, first_stream = observed_app
+    second_stream = StringIO()
+    second_app = create_app(log_stream=second_stream).app
+    first_offset = first_stream.tell()
+    second_journal = second_stream.getvalue()
+    storage = first_app.extensions["report_storage"]
+    settings = first_app.extensions["report_settings"]
+    original_format = settings.settings.response_format
+    target_format = report_type_enum.TXT if original_format is report_type_enum.CSV else report_type_enum.CSV
+    initial_path = Path(__file__).resolve().parents[2] / "settings.json"
+    values = json.loads(initial_path.read_text(encoding="utf-8"))
+    changed_path = tmp_path / "settings.json"
+    changed_path.write_text(json.dumps(values | {"response_format": target_format.name}), encoding="utf-8")
+    item = storage.items[0]
+    movement = transaction_model(datetime(2026, 2, 3), storage.warehouses[0], item, item.unit.base_unit, 5)
+
+    # Действие
+    storage.add(transaction_model, movement)
+    settings.load(str(changed_path))
+
+    # Проверка
+    recorded, changed = [json.loads(line) for line in first_stream.getvalue()[first_offset:].splitlines()]
+    assert (recorded["operation"], recorded["entity_code"]) == ("movement_recorded", movement.unique_code)
+    assert (changed["operation"], changed["details"]) == ("change", {"changed_fields": ["response_format"]})
+    assert second_stream.getvalue() == second_journal
+    assert second_app.extensions["report_storage"].find(transaction_model, movement.unique_code) is None
+    assert second_app.extensions["report_settings"].settings.response_format is original_format
 
 
 def test_logged_movements_register_models_after_successful_registration(observed_app):
@@ -233,7 +258,7 @@ def test_logged_settings_load_detects_only_applied_changes(observed_app, tmp_pat
     """<summary>Загрузка нового формата даёт одно событие изменения и сразу обновляет формат отчёта.</summary>"""
     # Подготовка
     app, stream = observed_app
-    settings = setting_manager()
+    settings = app.extensions["report_settings"]
     initial_path = Path(__file__).resolve().parents[2] / "settings.json"
     values = json.loads(initial_path.read_text(encoding="utf-8"))
     target = report_type_enum.TXT if settings.settings.response_format is report_type_enum.CSV else report_type_enum.CSV
@@ -254,7 +279,6 @@ def test_logged_settings_load_detects_only_applied_changes(observed_app, tmp_pat
     # Проверка
     records = [json.loads(line) for line in stream.getvalue().splitlines()]
     initial, changed = [record for record in records if record["subsystem"] == "SETTINGS"]
-    assert settings is app.extensions["report_settings"]
     assert initial["operation"] == "load"
     assert changed["operation"] == "change"
     assert changed["details"] == {"changed_fields": ["response_format"]}

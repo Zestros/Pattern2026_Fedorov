@@ -243,7 +243,7 @@ def test_seeded_movements_storage_manager_respects_settings(monkeypatch, tmp_pat
     default_path = Path(__file__).resolve().parents[2] / "settings.json"
     configured = tmp_path / "settings.json"
     configured.write_text(json.dumps(json.loads(default_path.read_text(encoding="utf-8")) | flags), encoding="utf-8")
-    manager = object.__new__(setting_manager)
+    manager = setting_manager.create_for_app()
     manager.load(str(configured))
 
     # Действие

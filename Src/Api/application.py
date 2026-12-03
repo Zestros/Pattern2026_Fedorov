@@ -16,7 +16,6 @@ from swagger_ui_bundle import swagger_ui_path
 from Src.Api.report_routes import register_report_routes
 from Src.Api.web_request_events import web_request_events
 from Src.Core.filter_operator_enum import filter_operator_enum
-from Src.Core.observer import observer
 from Src.Logics.logging_observer import logging_observer
 from Src.Logics.operation_logger import operation_logger
 from Src.Logics.prototype import prototype
@@ -25,6 +24,7 @@ from Src.Logics.report_service import report_service
 from Src.Logics.report_source_factory import report_source_factory
 from Src.Logics.settings_manager import setting_manager
 from Src.Logics.storage_manager import storage_manager
+from Src.Logics.storage_repository import storage_repository
 from Src.Logics.turnover_service import turnover_service
 
 
@@ -33,22 +33,24 @@ def create_app(*, log_stream: TextIO | None = None, log_path: Path | None = None
 
     project_dir = Path(__file__).resolve().parents[2]
     log_destination = log_stream if log_stream is not None else log_path or sys.stdout
-    dispatcher = observer()
-    dispatcher.add(logging_observer(operation_logger(log_destination)))
-    publish_event = dispatcher.notify
+    journal_observer = logging_observer(operation_logger(log_destination))
 
-    settings = setting_manager(publish_event=publish_event)
+    settings = setting_manager.create_for_app()
+    settings.subscribe(journal_observer)
     settings.load(str(project_dir / "settings.json"))
 
-    storage = storage_manager(settings.settings, publish_event=publish_event)
+    repository = storage_repository()
+    repository.subscribe(journal_observer)
+    storage = storage_manager.create_for_app(settings.settings, repository=repository)
     factory = report_factory(settings.settings, get_settings=lambda: settings.settings)
 
-    repository = storage.get_repository()
     service = report_service(repository, report_source_factory(), factory)
 
     api = connexion.FlaskApp(__name__, specification_dir="./")
     api.app.json.ensure_ascii = False
-    web_request_events(publish_event=publish_event).register(api.app)
+    http_events = web_request_events()
+    http_events.subscribe(journal_observer)
+    http_events.register(api.app)
 
     mappings = entity_mappings()
     resources = entity_resources(mappings)
@@ -61,13 +63,15 @@ def create_app(*, log_stream: TextIO | None = None, log_path: Path | None = None
     })
     entities = entity_service(
         repository, dto_mapper(mappings, repository, resources), resources, create_prototype,
-        publish_event=publish_event,
     )
+    entities.subscribe(journal_observer)
     turnover = turnover_service(repository, create_prototype)
     register_report_routes(api, repository, factory, service, entities, resources, dto_serializer(), turnover)
 
     api.app.extensions["report_storage"] = storage
     api.app.extensions["report_settings"] = settings
+    # Приложение хранит сильную ссылку, пока работает журнал.
+    api.app.extensions["operation_log_observer"] = journal_observer
 
     @api.app.get("/openapi.yaml")
     def openapi_spec():

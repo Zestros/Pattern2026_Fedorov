@@ -18,15 +18,10 @@ class storage_repository(abstract_entity_repository, abstract_event_source):
     """Хранит объекты по коду и атомарно регистрирует граф их зависимостей."""
     def __init__(self) -> None:
         """Создаёт независимый каталог, граф ссылок и общую блокировку операций."""
+        super().__init__()
         self.__models = {}
         self.__graph = reference_graph()
         self.__lock = RLock()
-        self.__publish_event: Callable[[operation_event_dto], None] | None = None
-
-    def set_event_publisher(self, publish_event: Callable[[operation_event_dto], None]) -> None:
-        """Подключает публикацию событий о регистрации складских движений."""
-        with self.__lock:
-            self.__publish_event = publish_event
 
     def list(self, entity_type: type[entity_model]) -> tuple[entity_model, ...]:
         """Возвращает снимок состава коллекции в порядке регистрации."""
@@ -132,8 +127,7 @@ class storage_repository(abstract_entity_repository, abstract_event_source):
                 value.validate_state()
             self.__publish(pending, outgoing)
 
-            publish_event = self.__publish_event
-            if publish_event is None:
+            if not self._has_subscribers():
                 return
             events = [
                 operation_event_dto(
@@ -150,7 +144,7 @@ class storage_repository(abstract_entity_repository, abstract_event_source):
                 if isinstance(movement, transaction_model)
             ]
         for event in events:
-            publish_event(event)
+            self._notify(event)
 
     def __collect_dependencies(self, pending: dict, original: entity_model | None = None) -> None:
         """Обходит каждый новый объект один раз, переиспользуя сохранённые зависимости."""

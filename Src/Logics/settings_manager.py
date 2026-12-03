@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from threading import RLock
 
 from Src.Core.abstract_event_source import abstract_event_source
@@ -17,24 +16,30 @@ class setting_manager(abstract_manager, abstract_event_source):
 
     __default_file_name: str = 'settings.json'
     __settings: settings_model = None
-    __load_lock = RLock()
-    __publish_event: Callable[[operation_event_dto], None] | None = None
+    __instance_lock = RLock()
+    __initialized = False
 
-    def __new__(cls, *, publish_event: Callable[[operation_event_dto], None] | None = None):
+    def __new__(cls):
         """Создаёт единственный экземпляр или возвращает существующий."""
-        if not hasattr(cls, 'instance'):
-            cls.instance = super(setting_manager, cls).__new__(cls)
-        return cls.instance
+        with cls.__instance_lock:
+            if not hasattr(cls, 'instance'):
+                cls.instance = super().__new__(cls)
+            return cls.instance
 
-    def __init__(self, *, publish_event: Callable[[operation_event_dto], None] | None = None) -> None:
-        """Подключает переданного издателя перед первой загрузкой настроек."""
-        if publish_event is not None:
-            self.set_event_publisher(publish_event)
+    def __init__(self) -> None:
+        """Подготавливает подписки и блокировку один раз для каждого менеджера."""
+        with self.__instance_lock:
+            if not self.__initialized:
+                super().__init__()
+                self.__load_lock = RLock()
+                self.__initialized = True
 
-    def set_event_publisher(self, publish_event: Callable[[operation_event_dto], None]) -> None:
-        """Подключает публикацию результатов загрузки настроек."""
-        with self.__load_lock:
-            self.__publish_event = publish_event
+    @classmethod
+    def create_for_app(cls) -> "setting_manager":
+        """Создаёт отдельный менеджер настроек для экземпляра приложения."""
+        instance = object.__new__(cls)
+        cls.__init__(instance)
+        return instance
 
     def load(self, file_name: str = "") -> None:
         """Читает JSON и сообщает об успешной загрузке или изменении настроек."""
@@ -50,12 +55,11 @@ class setting_manager(abstract_manager, abstract_event_source):
                 raise operation_exception("Не удалось загрузить файл настроек") from error
             self._is_loaded = self.convert()
             current = self.__settings
-            publish_event = self.__publish_event
 
-        if publish_event is None:
+        if not self._has_subscribers():
             return
         if previous is None:
-            publish_event(operation_event_dto(
+            self._notify(operation_event_dto(
                 subsystem=log_subsystem.SETTINGS, operation="load", phase=event_phase.COMPLETED,
             ))
             return
@@ -64,7 +68,7 @@ class setting_manager(abstract_manager, abstract_event_source):
         after = self.__parameter_values(current)
         changed_fields = tuple(name for name, value in after.items() if value != before[name])
         if changed_fields:
-            publish_event(operation_event_dto(
+            self._notify(operation_event_dto(
                 subsystem=log_subsystem.SETTINGS, operation="change", phase=event_phase.COMPLETED,
                 details={"changed_fields": changed_fields},
             ))

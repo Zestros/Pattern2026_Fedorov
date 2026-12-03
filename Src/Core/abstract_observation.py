@@ -8,5 +8,5 @@ class abstract_observation(ABC):
 
     @abstractmethod
     def handler(self, event: operation_event_dto) -> None:
-        """Обрабатывает событие, полученное от диспетчера."""
+        """Обрабатывает событие наблюдаемого источника."""
         pass

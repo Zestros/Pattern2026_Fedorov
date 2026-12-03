@@ -36,18 +36,13 @@ class entity_service(abstract_event_source):
     def __init__(
         self, repository: abstract_entity_repository, mapper: dto_mapper,
         resources: resource_catalog, create_prototype: Callable[..., prototype],
-        *, publish_event: Callable[[operation_event_dto], None] | None = None,
     ) -> None:
         """Получает зависимости для операций с сущностями."""
+        super().__init__()
         self.__repository = repository
         self.__mapper = mapper
         self.__resources = resources
         self.__create_prototype = create_prototype
-        self.__publish_event = publish_event
-
-    def set_event_publisher(self, publish_event: Callable[[operation_event_dto], None]) -> None:
-        """Подключает публикацию событий CRUD."""
-        self.__publish_event = publish_event
 
     def model_type(self, resource: str) -> type:
         """Возвращает тип модели зарегистрированного ресурса."""
@@ -127,14 +122,13 @@ class entity_service(abstract_event_source):
             "entity_type": (resource.strip().lower() or None) if isinstance(resource, str) else None,
             "entity_code": (code.strip() or None) if isinstance(code, str) else None,
         }
-        publish_event = self.__publish_event
-        if publish_event is None:
+        if not self._has_subscribers():
             yield entity
             return
 
         def publish(phase: event_phase, reason_code: str | None = None) -> None:
-            """Передаёт диспетчеру текущее состояние операции."""
-            publish_event(operation_event_dto(
+            """Передаёт подписчикам текущее состояние операции."""
+            self._notify(operation_event_dto(
                 subsystem=log_subsystem.CRUD, operation=operation, phase=phase, reason_code=reason_code, **entity,
             ))
 
